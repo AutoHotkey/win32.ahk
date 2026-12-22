@@ -26,6 +26,17 @@ loop parse 'and as contains false in is isset not or unset super true '
     . 'goto return try catch finally switch case', ' '
     ReservedWordMap[A_LoopField] := true
 
+; Check prerequisites.
+if !FileExist("Windows.Win32.winmd")
+    unexpected "Windows.Win32.winmd not found" ; TODO: Automatically download it?
+Win32_version := GetWinmdVersion("Windows.Win32.winmd") ; May be blank if version could not be determined
+if VerCompare(Win32_version, '>=71.0.45-preview') && !FileExist("Microsoft.Direct3D.D3D12.winmd")
+    unexpected "Microsoft.Direct3D.D3D12.winmd not found"
+D3D32_version := GetWinmdVersion("Microsoft.Direct3D.D3D12.winmd")
+if D3D32_version != "" && VerCompare(Win32_version, D3D32_version) != 0
+    unexpected Format("Version mismatch:`n`tWindows.Win32.winmd = {}`n`tMicrosoft.Direct3D.D3D12.winmd = {}"
+        , Win32_version, D3D32_version)
+
 ; Parse all metadata and build the full Win32 projection.
 Main()
 Main() {
@@ -38,6 +49,17 @@ Main() {
     ; Copy hand-coded files into the output directory.
     FileCopy "source\*", OutputDirectory "\", true
     FileCopy "winrt\guid.ahk", OutputDirectory "\", true
+    
+    ; Record the metadata version in the output README.
+    if Win32_version != "" {
+        readme := RegExReplace(FileRead("source\README.md"), 'This version is for .*\K(?=\.\R)'
+            , " and was generated from win32metadata v" Win32_version, &replaced, 1)
+        if replaced
+            FileOpen(OutputDirectory "\README.md", 'w').Write(readme)
+        else
+            unexpected "Couldn't find metadata insertion point in README"
+    } else
+        OutputDebug "Metadata version could not be determined, so was not inserted into README."
 }
 
 
@@ -799,6 +821,15 @@ indent(s) => RegExReplace(s, 'm)^(?=.)', "    ")
 Escape(s) {
     static esc := Map("`n", "n", "`r", "r", "`b", "b", "`t", "t", "`v", "v", "`a", "a", "`f", "f")
     return RegExReplace(s, "[`n`r`b`t`v`a`f``'`"]", m => '``' (esc[m[0]] ?? m[0]))
+}
+
+GetWinmdVersion(path) {
+    ; The CLI assembly version is always 1.0.0.0, so look to the Zone.Identifier
+    ; which FileExplorer sets when I use it to copy the winmd out of the nupkg.
+    ref := IniRead(path ":Zone.Identifier", "ZoneTransfer", "ReferrerUrl", "")
+    if RegExMatch(ref, '\.((?:\d+\.){2}\d+(?:-\w+)?)\.nupkg$', &ver)
+        return ver.1
+    return ""
 }
 
 ;@endregion
