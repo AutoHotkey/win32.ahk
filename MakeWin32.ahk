@@ -224,7 +224,7 @@ CollectMetadata() {
                 if f {
                     outer.functions[name] := f
                     f.name := name
-                    return
+                    continue
                 }
             } else if mp.attr.Has('Unicode') {
                 name := mp.name
