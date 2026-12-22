@@ -8,8 +8,11 @@ This is an early preview version.
 
 Requirements:
   - AutoHotkey v2.1-alpha... (check `#Requires` at the top of the script).
-  - `Win32metadata.winmd` from the [win32metadata NuGet package](https://www.nuget.org/packages/Microsoft.Windows.SDK.Win32Metadata/).
+  - `Windows.Win32.winmd`
+  - `Microsoft.Direct3D.D3D12.winmd` (for win32metadata v71.0.45-preview and later)
 
-**Note:** This script and the metadata file are required only to build the projection, not to use it.
+The two winmd files can be extracted from the NuGet package, which has a filename like `Microsoft.Windows.SDK.Win32Metadata.*.nupkg`, but is essentially a ZIP file and can be opened by File Explorer in Windows 11. The package file can be downloaded from [win32metadata/releases](https://github.com/microsoft/win32metadata/releases) or [NuGet](https://www.nuget.org/packages/Microsoft.Windows.SDK.Win32Metadata/).
+
+**Note:** This script and the metadata files are required only to build the projection, not to use it.
 
 Refer to [Releases](https://github.com/AutoHotkey/win32.ahk/releases), the `output` git branch or `lib/*` tags for usable libraries and usage documentation.
