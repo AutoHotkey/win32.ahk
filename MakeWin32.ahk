@@ -3,8 +3,6 @@ OutputRequires := "v2.1-alpha.37"
 OutputDirectory := "test\Win32"
 FileEncoding 'UTF-8'
 
-mdm := mdModule.Open("Windows.Win32.winmd")
-
 Namespaces := Map() ; [name] -> GatheredNamespace
 
 AliasMap := Map(
@@ -49,221 +47,301 @@ Main() {
 
 /**
  * Functions for parsing metadata and packaging it into more usable objects.
- * These are specific to Win32metadata and our global mdModule instance (mdm).
+ * These are specific to Win32metadata.
  */
 
 CollectMetadata() {
-    typeDefs := Map() ; [TypeDef row number] -> GatheredType
-    for td in mdm.EnumTypeDefs() {
-        tdp := mdm.GetTypeDefProps(td)
-        
-        ; Get the namespace or class which contains this type
-        if (tdp.flags & 7) >= 2 { ; tdNested...
-            name := tdp.name
-            scope := mdm.GetNestedClassProps(td)
-            outer := typeDefs[scope.Row]
-        } else {
-            SplitName tdp.name, &name, &scope
-            outer := Namespaces[scope] ??= GatheredNamespace(scope)
-        }
-        
-        def := GatheredType(td, name)
-        
-        ; Map it even if it will be dropped below
-        typeDefs[td.Row] := def
-        
-        def.attr := GetAttributes(td)
-        
-        arch := (def.attr['SupportedArchitecture']?)[1] ?? 7
-        if arch == 4 || arch == 0 || !(arch & 2) ; FIXME: Dropping X86-specific definitions to avoid duplicates.
-            continue ; Drop unsupported types (generally duplicates).
-        
-        ; Fields: structs, enum (underlying value), typedef (target type), Apis (constants)
-        for fd in mdm.EnumFields(td) {
-            fp := FieldInfo(fd)
-            if fp.flags & 0x10 { ; fdStatic
-                ; Win32metadata-specific: constants which aren't numbers or strings are encoded with
-                ; either [Guid] or [Constant], with the latter being a struct initializer expression
-                ; encoded as a string.
-                fp.value ??= fp.attr['Guid'] ?? fp.attr['Constant'][1]
-                ; TODO: Parse Constant initializer string and build code to construct a proper instance.
-                def.constants.Push(fp)
-            } else
-                def.fields.Push(fp)
-        }
-        
-        ; Methods: Apis (functions), interfaces, delegates
-        for md in mdm.EnumMethods(td)
-            def.methods.Push(MethodInfo(md))
-        
-        ; Implemented interfaces: interface base type
-        for t in mdm.EnumInterfaceImpls(td) {
-            if !(tdp.flags & 0x20) ; tdInterface
-                unexpected "Type {} implements interfaces", tdp.name
-            if A_Index != 1
-                unexpected "Interface {} implements more than 1 other interface", tdp.name
-            def.baseFullName := mdm.GetTypeRefProps(mdm.GetInterfaceImplProps(t).iface).name
-        }
-        
-        basicType := tdp.extends.IsNull() ? "" : mdm.GetTypeRefProps(tdp.extends).name
-        switch basicType, true {
-            case 'System.ValueType':
-                if def.attr.Has('NativeTypedef') {
-                    def.kind := 'typedef'
-                    if def.fields.Length != 1
-                        unexpected "Typedef {} has {} fields", tdp.name, def.fields.Length
-                } else if def.fields.Length + def.constants.Length == 0 && (clsid := def.attr['Guid'] ?? 0) {
-                    ; Per https://github.com/microsoft/win32metadata/issues/271, some of these are what
-                    ; we have in place of CLSID_* constants, but not all are CLSIDs.  windows-rs handles
-                    ; this by just defining a GUID constant with the exact metadata name.
-                    outer.constants[def.name] := {name: def.name, value: clsid}
-                    continue
-                } else {
-                    def.kind := 'struct'
-                }
-                
-            case 'System.Enum':
-                def.kind := 'enum'
-                if def.fields.Length != 1
-                    unexpected "Enum {} has {} fields", tdp.name, def.fields.Length
-                
-            case 'System.MulticastDelegate':
-                def.kind := 'delegate'
-                ; A constructor exists for metadata consistency, but isn't real.
-                if (def.methods[1].flags & 0x140) == 0 && def.methods[1].name == '.ctor' ; mdNewSlot | mdVirtual
-                    def.methods.RemoveAt(1)
-                ; Delegate should have exactly one virtual method, named Invoke.
-                if def.methods.Length != 1 || def.methods[1].name !== 'Invoke'
-                    unexpected "Delegate {} has unexpected methods", tdp.name
-                
-            case 'System.Object':
-                if name !== 'Apis'
-                    unexpected "Class is not API container or struct", tdp.name
-                if (tdp.flags & 0x180) != 0x180 ; tdAbstract | tdSealed
-                    unexpected "API class is not static", tdp.name
-                if outer is GatheredType
-                    unexpected "API class is nested", tdp.name
-                ; Global functions and constants are contained within `static class Apis`.
-                CollectApis(def, outer)
-                continue
-                
-            case '':
-                if !(tdp.flags & 0x20) ; tdInterface
-                    unexpected "Type has null base but is not an interface", name
-                def.kind := 'interface'
-                
-            case 'System.Attribute':
-                ; Attribute classes are defined only for metadata purposes.
-                continue
-                
-            default:
-                ; Win32metadata doesn't define any classes with a superclass.
-                unexpected "Base type not handled", basicType
-        }
-        
-        ; Store CorTypeAttr flags (other tdp props are already handled).
-        def.flags := tdp.flags
-        
-        if outer.typeMap.Has(name)
-            unexpected "Duplicate type", name
-            
-        ; Map types by name but also retain sequence
-        outer.typeMap[name] := def
-        outer.typeList.Push(def)
-    }
-}
-
-CollectApis(def, outer) {
-    for mp in def.methods {
-        if (mp.pinvoke.flags & 0x0700) > 0x0300
-            unexpected "Fastcall or Thiscall API found", mp.name
-        
-        if av := mp.attr['SupportedArchitecture'] ?? 0 {
-            arch := av[1]
-            if !(arch & 3)
-                continue ; Likely ARM64-specific.
-            ; FIXME: Some APIs have separate x86 and x64 implementations; we only keep the last.
-        }
-        
-        ; FIXME: A/W handling should be in the translation phase.
-        if mp.attr.Has('Ansi') {
-            name := mp.name
-            if SubStr(name, -1) == 'A'
-                name := SubStr(name, 1, -1)
-            f := outer.functions.Delete(name 'W') ?? 0
-            if f {
-                outer.functions[name] := f
-                f.name := name
-                return
-            }
-        } else if mp.attr.Has('Unicode') {
-            name := mp.name
-            if SubStr(name, -1) == 'W'
-                name := SubStr(name, 1, -1)
-            f := outer.functions.Delete(name 'A') ?? outer.functions.Delete(name) ?? 0
-            if f
-                mp.name := name
-        }
-        
-        outer.functions[mp.name] := mp
+    ; D3D12 is separate since win32metadata v71.0.45-preview
+    if FileExist("Microsoft.Direct3D.D3D12.winmd") {
+        mdm := mdModule.Open("Microsoft.Direct3D.D3D12.winmd")
+        CollectTypes()
     }
     
-    ; Copy constants from the Apis class into the module.
-    outer.constants.Capacity := def.constants.Length
-    for c in def.constants
-        outer.constants[c.name] := c
-}
-
-MethodInfo(md) {
-    mp := mdm.GetMethodProps(md)
-    mp.attr := GetAttributes(md)
-    if mp.flags & 0x2000 ; mdPInvokeImpl
-        mp.pinvoke := mdm.GetPinvokeMap(mp.t) ; This corresponds to [DllImport].
-    types := mdSignatureDecoder(mp.sig).Decode()
-    args := []
-    args.Length := types.Length ; includes return value at index 1
-    for pd in mdm.EnumParams(md) {
-        pp := mdm.GetParamProps(pd)
-        pp.attr := GetAttributes(pd)
-        args[pp.index + 1] := pp ; pp.index is 0 for return value
+    mdm := mdModule.Open("Windows.Win32.winmd")
+    CollectTypes()
+    
+    CollectTypes() {
+        typeDefs := Map() ; [TypeDef row number] -> GatheredType
+        for td in mdm.EnumTypeDefs() {
+            tdp := mdm.GetTypeDefProps(td)
+            
+            ; Get the namespace or class which contains this type
+            if (tdp.flags & 7) >= 2 { ; tdNested...
+                name := tdp.name
+                scope := mdm.GetNestedClassProps(td)
+                outer := typeDefs[scope.Row]
+            } else {
+                SplitName tdp.name, &name, &scope
+                outer := Namespaces[scope] ??= GatheredNamespace(scope)
+            }
+            
+            def := GatheredType(td, name)
+            
+            ; Map it even if it will be dropped below
+            typeDefs[td.Row] := def
+            
+            def.attr := GetAttributes(td)
+            
+            arch := (def.attr['SupportedArchitecture']?)[1] ?? 7
+            if arch == 4 || arch == 0 || !(arch & 2) ; FIXME: Dropping X86-specific definitions to avoid duplicates.
+                continue ; Drop unsupported types (generally duplicates).
+            
+            ; Fields: structs, enum (underlying value), typedef (target type), Apis (constants)
+            for fd in mdm.EnumFields(td) {
+                fp := FieldInfo(fd, td)
+                if fp.flags & 0x10 { ; fdStatic
+                    ; Win32metadata-specific: constants which aren't numbers or strings are encoded with
+                    ; either [Guid] or [Constant], with the latter being a struct initializer expression
+                    ; encoded as a string.
+                    fp.value ??= fp.attr['Guid'] ?? fp.attr['Constant'][1]
+                    ; TODO: Parse Constant initializer string and build code to construct a proper instance.
+                    def.constants.Push(fp)
+                } else
+                    def.fields.Push(fp)
+            }
+            
+            ; Methods: Apis (functions), interfaces, delegates
+            for md in mdm.EnumMethods(td)
+                def.methods.Push(MethodInfo(md, td))
+            
+            ; Implemented interfaces: interface base type
+            for t in mdm.EnumInterfaceImpls(td) {
+                if !(tdp.flags & 0x20) ; tdInterface
+                    unexpected "Type {} implements interfaces", tdp.name
+                if A_Index != 1
+                    unexpected "Interface {} implements more than 1 other interface", tdp.name
+                def.baseFullName := mdm.GetTypeRefProps(mdm.GetInterfaceImplProps(t).iface).name
+            }
+            
+            basicType := tdp.extends.IsNull() ? "" : mdm.GetTypeRefProps(tdp.extends).name
+            switch basicType, true {
+                case 'System.ValueType':
+                    if def.attr.Has('NativeTypedef') {
+                        def.kind := 'typedef'
+                        if def.fields.Length != 1
+                            unexpected "Typedef {} has {} fields", tdp.name, def.fields.Length
+                    } else if def.fields.Length + def.constants.Length == 0 && (clsid := def.attr['Guid'] ?? 0) {
+                        ; Per https://github.com/microsoft/win32metadata/issues/271, some of these are what
+                        ; we have in place of CLSID_* constants, but not all are CLSIDs.  windows-rs handles
+                        ; this by just defining a GUID constant with the exact metadata name.
+                        outer.constants[def.name] := {name: def.name, value: clsid}
+                        continue
+                    } else {
+                        def.kind := 'struct'
+                    }
+                    
+                case 'System.Enum':
+                    def.kind := 'enum'
+                    if def.fields.Length != 1
+                        unexpected "Enum {} has {} fields", tdp.name, def.fields.Length
+                    
+                case 'System.MulticastDelegate':
+                    def.kind := 'delegate'
+                    ; A constructor exists for metadata consistency, but isn't real.
+                    if (def.methods[1].flags & 0x140) == 0 && def.methods[1].name == '.ctor' ; mdNewSlot | mdVirtual
+                        def.methods.RemoveAt(1)
+                    ; Delegate should have exactly one virtual method, named Invoke.
+                    if def.methods.Length != 1 || def.methods[1].name !== 'Invoke'
+                        unexpected "Delegate {} has unexpected methods", tdp.name
+                    
+                case 'System.Object':
+                    if name !== 'Apis'
+                        unexpected "Class is not API container or struct", tdp.name
+                    if (tdp.flags & 0x180) != 0x180 ; tdAbstract | tdSealed
+                        unexpected "API class is not static", tdp.name
+                    if outer is GatheredType
+                        unexpected "API class is nested", tdp.name
+                    ; Global functions and constants are contained within `static class Apis`.
+                    CollectApis(def, outer)
+                    continue
+                    
+                case '':
+                    if !(tdp.flags & 0x20) ; tdInterface
+                        unexpected "Type has null base but is not an interface", name
+                    def.kind := 'interface'
+                    
+                case 'System.Attribute':
+                    ; Attribute classes are defined only for metadata purposes.
+                    continue
+                    
+                default:
+                    ; Win32metadata doesn't define any classes with a superclass.
+                    unexpected "Base type not handled", basicType
+            }
+            
+            ; Store CorTypeAttr flags (other tdp props are already handled).
+            def.flags := tdp.flags
+            
+            if outer.typeMap.Has(name)
+                unexpected "Duplicate type", name
+                
+            ; Map types by name but also retain sequence
+            outer.typeMap[name] := def
+            outer.typeList.Push(def)
+        }
     }
-    ret := args.RemoveAt(1) ?? {}
-    ret.type := types.RemoveAt(1)
-    for a in types
-        (args[A_Index] ??= {index: A_Index}).type := a
-    mp.args := args
-    mp.ret := ret
-    return mp
-}
 
-FieldInfo(fd) {
-    fp := mdm.GetFieldProps(fd)
-    if (fp.flags & 7) != 6
-        unexpected "Field is not public", fp.name
-    fp.attr := GetAttributes(fd)
-    if fp.flags & 0x8000 ; hasDefault
-        fp.value := mdGetFieldConstant(mdm, fd)
-    fp.type := mdSignatureDecoder(fp.sig).Decode()
-    return fp
-}
-
-AttributeInfo(tkAttr) {
-    ap := mdm.GetCustomAttributeProps(tkAttr)
-    mrp := mdm.GetMemberRefProps(ap.ctor)
-    name := RegExReplace(mdm.GetTypeRefProps(mrp.parent).name, '^.*\.|Attribute$')
-    return {
-        name: name,
-        data: name == 'Guid' ? GUID(ap.data.ptr + 2) : mdDecodeAttribData(ap.data, mrp.sig)
+    CollectApis(def, outer) {
+        for mp in def.methods {
+            if (mp.pinvoke.flags & 0x0700) > 0x0300
+                unexpected "Fastcall or Thiscall API found", mp.name
+            
+            if av := mp.attr['SupportedArchitecture'] ?? 0 {
+                arch := av[1]
+                if !(arch & 3)
+                    continue ; Likely ARM64-specific.
+                ; FIXME: Some APIs have separate x86 and x64 implementations; we only keep the last.
+            }
+            
+            ; FIXME: A/W handling should be in the translation phase.
+            if mp.attr.Has('Ansi') {
+                name := mp.name
+                if SubStr(name, -1) == 'A'
+                    name := SubStr(name, 1, -1)
+                f := outer.functions.Delete(name 'W') ?? 0
+                if f {
+                    outer.functions[name] := f
+                    f.name := name
+                    return
+                }
+            } else if mp.attr.Has('Unicode') {
+                name := mp.name
+                if SubStr(name, -1) == 'W'
+                    name := SubStr(name, 1, -1)
+                f := outer.functions.Delete(name 'A') ?? outer.functions.Delete(name) ?? 0
+                if f
+                    mp.name := name
+            }
+            
+            outer.functions[mp.name] := mp
+        }
+        
+        ; Copy constants from the Apis class into the module.
+        outer.constants.Capacity := def.constants.Length
+        for c in def.constants
+            outer.constants[c.name] := c
     }
-}
 
-GetAttributes(tk) {
-    ats := Map()
-    for at in mdm.EnumCustomAttributes(tk) {
-        at := AttributeInfo(at)
-        ats[at.name] := at.data
+    MethodInfo(md, tscope) {
+        mp := mdm.GetMethodProps(md)
+        mp.attr := GetAttributes(md)
+        if mp.flags & 0x2000 ; mdPInvokeImpl
+            mp.pinvoke := mdm.GetPinvokeMap(mp.t) ; This corresponds to [DllImport].
+        types := mdSignatureDecoder(mp.sig).Decode()
+        loop types.Length
+            types[A_Index] := FillTypeToken(types[A_Index], tscope)
+        args := []
+        args.Length := types.Length ; includes return value at index 1
+        for pd in mdm.EnumParams(md) {
+            pp := mdm.GetParamProps(pd)
+            pp.attr := GetAttributes(pd)
+            args[pp.index + 1] := pp ; pp.index is 0 for return value
+        }
+        ret := args.RemoveAt(1) ?? {}
+        ret.type := types.RemoveAt(1)
+        for a in types
+            (args[A_Index] ??= {index: A_Index}).type := a
+        mp.args := args
+        mp.ret := ret
+        return mp
     }
-    return ats
+
+    FieldInfo(fd, tscope) {
+        fp := mdm.GetFieldProps(fd)
+        if (fp.flags & 7) != 6
+            unexpected "Field is not public", fp.name
+        fp.attr := GetAttributes(fd)
+        if fp.flags & 0x8000 ; hasDefault
+            fp.value := mdGetFieldConstant(mdm, fd)
+        fp.type := FillTypeToken(mdSignatureDecoder(fp.sig).Decode(), tscope)
+        return fp
+    }
+
+    AttributeInfo(tkAttr) {
+        ap := mdm.GetCustomAttributeProps(tkAttr)
+        mrp := mdm.GetMemberRefProps(ap.ctor)
+        name := RegExReplace(mdm.GetTypeRefProps(mrp.parent).name, '^.*\.|Attribute$')
+        return {
+            name: name,
+            data: name == 'Guid' ? GUID(ap.data.ptr + 2) : mdDecodeAttribData(ap.data, mrp.sig)
+        }
+    }
+
+    GetAttributes(tk) {
+        ats := Map()
+        for at in mdm.EnumCustomAttributes(tk) {
+            at := AttributeInfo(at)
+            ats[at.name] := at.data
+        }
+        return ats
+    }
+
+    FillTypeToken(t, tscope) {
+        if t is mdModifier {
+            t.t := FillTypeToken(t.t, tscope)
+            return t
+        }
+        if t is String ; Name of primitive type
+            return t
+        if !(t is mdToken)
+            unexpected "Bad type", Type(t)
+        switch t.type {
+        case 'TypeDef':
+            t.p := mdm.GetTypeDefProps(t)
+        case 'TypeRef':
+            t.p := tp := mdm.GetTypeRefProps(t)
+            VerifyTypeRef(tp, tscope)
+        default:
+            unexpected "Bad token type", t.type
+        }
+        return t
+    }
+    
+    VerifyTypeRef(tp, tscope) {
+        if tp.scope.type == 'TypeRef' {
+            ; These checks are to ensure that we don't unknowingly reference the wrong type.
+            ; Compare each scope by name (could be a struct in a union in a struct, etc.).
+            ; mdm.FindTypeDefByName() == def.td won't work as a shortcut because of the
+            ; presence of duplicate type names with different [SupportedArchitecture(n)].
+            referencedTRP := mdm.GetTypeRefProps(tp.scope)
+            if !IsSet(tscope)
+                unexpected "Type {} in {} was referenced in an unknown scope", tp.name, referencedTRP.name
+            thisTD := tscope
+            loop {
+                thisTDP := mdm.GetTypeDefProps(thisTD)
+                thisIsNested := (thisTDP.flags & 7) >= 2 ; tdNested..
+                if thisTDP.name !== referencedTRP.name || thisIsNested != (referencedTRP.scope.t != 1) {
+                    if thisTDP.name == 'Windows.Win32.Graphics.GdiPlus.Version'
+                        return ; Ignore this; it's due to an error in the metadata (microsoft/win32metadata#2426).
+                    unexpected "TypeRef to nested class outside current class"
+                }
+                if !thisIsNested
+                    break
+                referencedTRP := mdm.GetTypeRefProps(referencedTRP.scope)
+                thisTD := mdm.GetNestedClassProps(thisTD)
+            }
+        } else if tp.scope.t != 1 && !AliasMap.Has(tp.name) {
+            if tp.scope.type !== 'AssemblyRef'
+                unexpected 'Unhandled scope type {} for type "{}"', tp.scope.type, tp.name
+            ; if tp.name !~= '^Windows\.Win32\.|^System\.Guid$'
+            ;     OutputDebug "external ref: " tp.name "`n"
+            ; if SubStr(tp.name, 1, 8) == 'Windows.'
+            ;     return 'UnsupportedType("' tp.name '")'
+            ; unexpected 'Unhandled scope type {} for type "{}"', tp.scope.type, tp.name
+            static assemblies := Map(
+                ; Win32metadata assemblies
+                'Windows.Win32.winmd', 0,
+                'Microsoft.Direct3D.D3D12.winmd', 0,
+                ; WinRT assemblies (not currently supported)
+                'Windows.Foundation.FoundationContract', 1,
+                'Windows.Foundation.UniversalApiContract', 1,
+            )
+            winmd := mdm.GetAssemblyRefName(tp.scope)
+            tp.unsupported := assemblies[winmd] ?? 2
+            if tp.unsupported > 1
+                OutputDebug "Unexpected AssemblyRef " winmd "`n"
+        }
+    }
 }
 
 ;@endregion
@@ -288,42 +366,13 @@ TranslateType(t, def?, module) {
     }
     if t is String ; Name of primitive type
         return AliasMap[t] ?? t
-    if !(t is mdToken)
-        unexpected "Bad type", Type(t)
-    if t.type == 'TypeRef'
-        tp := mdm.GetTypeRefProps(t)
-    else if t.type == 'TypeDef'
-        tp := mdm.GetTypeDefProps(t)
-    else
-        unexpected "Bad token type", t.Type
+    tp := t.p
     if a := AliasMap.Get(tp.name, false)
         return a ; Guid?
-    if tp.scope?.t != 1 ?? false {
-        if tp.scope.type !== 'TypeRef' {
-            if SubStr(tp.name, 1, 8) == 'Windows.'
-                return 'UnsupportedType("' tp.name '")'
-            unexpected 'Unhandled scope type {} for type "{}"', tp.scope.type, tp.name
-        }
-        ; These checks are to ensure that we don't unknowingly reference the wrong type.
-        ; Compare each scope by name (could be a struct in a union in a struct, etc.).
-        ; mdm.FindTypeDefByName() == def.td won't work as a shortcut because of the
-        ; presence of duplicate type names with different [SupportedArchitecture(n)].
-        referencedTRP := mdm.GetTypeRefProps(tp.scope)
-        if !IsSet(def)
-            unexpected "Type {} in {} was referenced in an unknown scope", tp.name, referencedTRP.name
-        thisTD := def.td
-        loop {
-            thisTDP := mdm.GetTypeDefProps(thisTD)
-            thisIsNested := (thisTDP.flags & 7) >= 2 ; tdNested..
-            if thisTDP.name !== referencedTRP.name || thisIsNested != (referencedTRP.scope.t != 1)
-                unexpected "TypeRef to nested class outside current class"
-            if !thisIsNested
-                break
-            referencedTRP := mdm.GetTypeRefProps(referencedTRP.scope)
-            thisTD := mdm.GetNestedClassProps(thisTD)
-        }
+    if tp.scope?.type == 'TypeRef' ?? false ; Nested type
         return 'this.' tp.name
-    }
+    if tp.unsupported ?? false
+        return 'UnsupportedType("' tp.name '")'
     SplitName tp.name, &origName, &moduleName
     ourName := Namespaces[moduleName].typeMap[origName]?.name
     if !IsSet(ourName)
